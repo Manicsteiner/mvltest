@@ -140,30 +140,34 @@ jobs:
         shell: pwsh
         run: |
           $files = '${{ steps.mvls.outputs.file_list }}' | ConvertFrom-Json
+          if ($files -is [string]) { $files = @($files) }  # 兜底单元素
+
           $resultsRoot = "results"
           New-Item -ItemType Directory -Path $resultsRoot -Force | Out-Null
+          $testDir = Join-Path (Get-Location) "test"
+          $exe = Join-Path $testDir "mvlView.exe"
+          $mvlRoot = Join-Path (Get-Location) "mvl"
 
+          $failures = 0
           foreach ($name in $files) {
             $safeName = [System.IO.Path]::GetFileNameWithoutExtension($name)
             $outDir = Join-Path $resultsRoot $safeName
             New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-
             Write-Host "===== 测试文件: $name ====="
 
-            # 清理可能存在的 chara 目录
-            if (Test-Path "./chara") { Remove-Item -Path "./chara" -Recurse -Force }
+            $charaPath = Join-Path $testDir "chara"
+            if (Test-Path $charaPath) { Remove-Item -Path $charaPath -Recurse -Force }
 
-            # 在 test 目录运行，通配符 *.mvl，但当前只指定该文件，避免一次跑全部
-            # 使用 Start-Process 捕获退出码和输出
-            $exe = Join-Path (Get-Location) "test/mvlView.exe"
-            $arg = "`"$name`""
+            # 传绝对路径，避免工作目录 test/ 下找不到 mvl
+            $mvlPath = (Resolve-Path (Join-Path $mvlRoot $name)).Path
+
             $stdout = Join-Path $outDir "stdout.log"
             $stderr = Join-Path $outDir "stderr.log"
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $exe
-            $psi.Arguments = $arg
-            $psi.WorkingDirectory = (Join-Path (Get-Location) "test")
+            $psi.Arguments = "`"$mvlPath`""
+            $psi.WorkingDirectory = $testDir
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
             $psi.UseShellExecute = $false
@@ -172,41 +176,55 @@ jobs:
             $proc = New-Object System.Diagnostics.Process
             $proc.StartInfo = $psi
             $proc.Start() | Out-Null
-            $stdoutText = $proc.StandardOutput.ReadToEnd()
-            $stderrText = $proc.StandardError.ReadToEnd()
-            $proc.WaitForExit()
+            # 异步读取避免死锁
+            $stdoutText = ""
+            $stderrText = ""
+            $outEvent = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action { $global:outBuf += $EventArgs.Data + "`n" }
+            $errEvent = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action { $global:errBuf += $EventArgs.Data + "`n" }
+            $global:outBuf = ""; $global:errBuf = ""
+            $proc.BeginOutputReadLine()
+            $proc.BeginErrorReadLine()
+
+            if (-not $proc.WaitForExit(300000)) {
+              Write-Warning "超时 300s，终止进程"
+              try { $proc.Kill() } catch {}
+              $proc.WaitForExit()
+              $timedOut = $true
+            } else {
+              $timedOut = $false
+            }
             $exitCode = $proc.ExitCode
 
-            $stdoutText | Out-File -FilePath $stdout -Encoding utf8
-            $stderrText | Out-File -FilePath $stderr -Encoding utf8
+            Unregister-Event -SourceIdentifier $outEvent.Name -ErrorAction SilentlyContinue
+            Unregister-Event -SourceIdentifier $errEvent.Name -ErrorAction SilentlyContinue
 
-            Write-Host "退出码: $exitCode"
-            if ($exitCode -ne 0) {
-              Write-Warning "程序退出码非零，收集失败信息"
-              "EXIT_CODE=$exitCode" | Out-File -FilePath (Join-Path $outDir "exit_code.txt") -Encoding utf8
-            } else {
-              "EXIT_CODE=0" | Out-File -FilePath (Join-Path $outDir "exit_code.txt") -Encoding utf8
-            }
+            $global:outBuf | Out-File -FilePath $stdout -Encoding utf8
+            $global:errBuf | Out-File -FilePath $stderr -Encoding utf8
 
-            # 收集 chara 输出（成功时）
-            $charaPath = Join-Path (Join-Path (Get-Location) "test") "chara"
+            $status = if ($timedOut) { "TIMEOUT" } elseif ($exitCode -ne 0) { "FAIL" } else { "PASS" }
+            "EXIT_CODE=$exitCode`nSTATUS=$status`nTIMED_OUT=$timedOut" | Out-File -FilePath (Join-Path $outDir "exit_code.txt") -Encoding utf8
+            if ($status -ne "PASS") { $failures++ }
+
+            # 收集 chara（整个目录复制，避免空目录 * 报错）
             if (Test-Path $charaPath) {
-              Write-Host "收集 chara 输出到 $outDir"
-              Copy-Item -Path (Join-Path $charaPath "*") -Destination $outDir -Recurse -Force -ErrorAction SilentlyContinue
+              $charaItems = Get-ChildItem -Path $charaPath -Force
+              if ($charaItems.Count -gt 0) {
+                Copy-Item -Path $charaPath -Destination (Join-Path $outDir "chara") -Recurse -Force
+                Write-Host "已收集 chara 输出 ($($charaItems.Count) 项)"
+              } else {
+                Write-Warning "chara 目录存在但为空"
+              }
             } else {
-              Write-Warning "未找到 chara 目录（可能运行失败或未生成输出）"
+              Write-Warning "未找到 chara 目录"
             }
 
-            # 清理运行结果，准备下一个文件
-            if (Test-Path $charaPath) {
-              Remove-Item -Path $charaPath -Recurse -Force
-              Write-Host "已清理 chara 目录"
-            }
-            # 清理 test 目录下可能生成的其它输出，避免干扰
-            Get-ChildItem -Path (Join-Path (Get-Location) "test") -File -Filter "*.png" -ErrorAction SilentlyContinue | Remove-Item -Force
+            # 清理，避免污染下一轮
+            if (Test-Path $charaPath) { Remove-Item -Path $charaPath -Recurse -Force }
+            Get-ChildItem -Path $testDir -File -Filter "*.png" -ErrorAction SilentlyContinue | Remove-Item -Force
           }
 
-          Write-Host "所有文件测试完成"
+          "TOTAL=$($files.Count)`nFAILURES=$failures" | Out-File -FilePath (Join-Path $resultsRoot "summary.txt") -Encoding utf8
+          Write-Host "完成：$($files.Count) 个文件，失败 $failures 个"
 
       - name: Package results
         shell: pwsh
