@@ -35,6 +35,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Setup dotnet SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            ${{ inputs.dotnet_version }}.0.x
+
       - name: Resolve latest prerelease asset
         id: resolve
         shell: pwsh
