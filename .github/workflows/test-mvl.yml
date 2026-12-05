@@ -73,9 +73,35 @@ jobs:
           $url = "${{ steps.resolve.outputs.download_url }}"
           $zip = "MvlView.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
+
+          # 先解压到临时目录
+          $tmp = "extract_tmp"
+          if (Test-Path $tmp) { Remove-Item -Path $tmp -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $tmp -Force
+
+          # 压缩包内含一层顶层文件夹，找到 mvlView.exe 所在目录
+          $exe = Get-ChildItem -Path $tmp -Recurse -Filter "mvlView.exe" -File | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "解压后未找到 mvlView.exe"
+            Get-ChildItem -Path $tmp -Recurse | Select-Object FullName
+            exit 1
+          }
+
+          # 该 exe 所在目录的内容即需要放到 test/ 的内容
+          $srcDir = $exe.Directory.FullName
+          Write-Host "检测到程序目录: $srcDir"
+
+          if (Test-Path "test") { Remove-Item -Path "test" -Recurse -Force }
           New-Item -ItemType Directory -Path "test" -Force | Out-Null
-          Expand-Archive -Path $zip -DestinationPath "test" -Force
-          Write-Host "解压完成，test 目录内容："
+
+          # 把 srcDir 下的所有内容（含子目录）移动到 test/，去掉顶层文件夹
+          Get-ChildItem -Path $srcDir -Force | ForEach-Object {
+            Move-Item -Path $_.FullName -Destination "test" -Force
+          }
+
+          Remove-Item -Path $tmp -Recurse -Force
+
+          Write-Host "解压并整理完成，test 目录内容："
           Get-ChildItem -Path "test" -Recurse | Select-Object FullName
 
       - name: Verify mvlView.exe exists
