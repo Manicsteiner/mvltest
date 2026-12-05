@@ -1,0 +1,192 @@
+name: Test MvlView on Selected Architecture
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: '目标架构'
+        required: true
+        type: choice
+        options:
+          - arm64
+          - x64
+          - x64-on-arm
+        default: 'arm64'
+      dotnet_version:
+        description: '.NET 版本'
+        required: true
+        type: choice
+        options:
+          - '8'
+          - '9'
+          - '10'
+          - '11'
+        default: '10'
+
+env:
+  MVLVIEW_REPO: Manicsteiner/mvl_preview
+
+jobs:
+  test:
+    # 根据架构选择 runner
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-vs2026-arm' || inputs.arch == 'x64' && 'windows-latest' || inputs.arch == 'x64-on-arm' && 'windows-11-vs2026-arm' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve latest prerelease asset
+        id: resolve
+        shell: pwsh
+        run: |
+          $repo = "${{ env.MVLVIEW_REPO }}"
+          $arch = "${{ inputs.arch }}"
+          $dotnet = "${{ inputs.dotnet_version }}"
+
+          # x64-on-arm 实际下载 x64 包在 ARM runner 上运行
+          $assetArch = if ($arch -eq 'x64-on-arm') { 'x64' } else { $arch }
+          $assetName = "MvlView_${assetArch}_net${dotnet}.zip"
+
+          # 获取最新 prerelease（包含预发布）
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases" -Headers @{ 'Accept' = 'application/vnd.github+json' }
+          $prerelease = $releases | Where-Object { $_.prerelease } | Select-Object -First 1
+          if (-not $prerelease) {
+            Write-Error "未找到 prerelease"
+            exit 1
+          }
+
+          $asset = $prerelease.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+          if (-not $asset) {
+            Write-Error "在 prerelease $($prerelease.tag_name) 中未找到资产 $assetName。可用资产："
+            $prerelease.assets.name | ForEach-Object { Write-Host " - $_" }
+            exit 1
+          }
+
+          Write-Host "使用 prerelease: $($prerelease.tag_name)"
+          Write-Host "下载资产: $($asset.name)"
+          "download_url=$($asset.browser_download_url)" >> $env:GITHUB_OUTPUT
+          "tag=$($prerelease.tag_name)" >> $env:GITHUB_OUTPUT
+
+      - name: Download and extract MvlView to /test/
+        shell: pwsh
+        run: |
+          $url = "${{ steps.resolve.outputs.download_url }}"
+          $zip = "MvlView.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          New-Item -ItemType Directory -Path "test" -Force | Out-Null
+          Expand-Archive -Path $zip -DestinationPath "test" -Force
+          Write-Host "解压完成，test 目录内容："
+          Get-ChildItem -Path "test" -Recurse | Select-Object FullName
+
+      - name: Verify mvlView.exe exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "./test/mvlView.exe")) {
+            Write-Error "未找到 ./test/mvlView.exe"
+            Get-ChildItem -Path "test" -Recurse | Select-Object FullName
+            exit 1
+          }
+          Write-Host "mvlView.exe 存在"
+
+      - name: Collect .mvl files
+        id: mvls
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "./mvl" -Filter "*.mvl" -File -ErrorAction SilentlyContinue
+          if (-not $files -or $files.Count -eq 0) {
+            Write-Error "./mvl/ 目录中未找到 .mvl 文件"
+            exit 1
+          }
+          Write-Host "找到 $($files.Count) 个 .mvl 文件："
+          $files | ForEach-Object { Write-Host " - $($_.Name) ($($_.Length) bytes)" }
+          # 输出文件名列表给后续步骤（用 JSON 数组）
+          $names = $files | ForEach-Object { $_.Name }
+          $json = ConvertTo-Json -InputObject $names -Compress
+          "file_list=$json" >> $env:GITHUB_OUTPUT
+
+      - name: Run tests per file
+        shell: pwsh
+        run: |
+          $files = '${{ steps.mvls.outputs.file_list }}' | ConvertFrom-Json
+          $resultsRoot = "results"
+          New-Item -ItemType Directory -Path $resultsRoot -Force | Out-Null
+
+          foreach ($name in $files) {
+            $safeName = [System.IO.Path]::GetFileNameWithoutExtension($name)
+            $outDir = Join-Path $resultsRoot $safeName
+            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+            Write-Host "===== 测试文件: $name ====="
+
+            # 清理可能存在的 chara 目录
+            if (Test-Path "./chara") { Remove-Item -Path "./chara" -Recurse -Force }
+
+            # 在 test 目录运行，通配符 *.mvl，但当前只指定该文件，避免一次跑全部
+            # 使用 Start-Process 捕获退出码和输出
+            $exe = Join-Path (Get-Location) "test/mvlView.exe"
+            $arg = "`"$name`""
+            $stdout = Join-Path $outDir "stdout.log"
+            $stderr = Join-Path $outDir "stderr.log"
+
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = $arg
+            $psi.WorkingDirectory = (Join-Path (Get-Location) "test")
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            $proc.Start() | Out-Null
+            $stdoutText = $proc.StandardOutput.ReadToEnd()
+            $stderrText = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            $exitCode = $proc.ExitCode
+
+            $stdoutText | Out-File -FilePath $stdout -Encoding utf8
+            $stderrText | Out-File -FilePath $stderr -Encoding utf8
+
+            Write-Host "退出码: $exitCode"
+            if ($exitCode -ne 0) {
+              Write-Warning "程序退出码非零，收集失败信息"
+              "EXIT_CODE=$exitCode" | Out-File -FilePath (Join-Path $outDir "exit_code.txt") -Encoding utf8
+            } else {
+              "EXIT_CODE=0" | Out-File -FilePath (Join-Path $outDir "exit_code.txt") -Encoding utf8
+            }
+
+            # 收集 chara 输出（成功时）
+            $charaPath = Join-Path (Join-Path (Get-Location) "test") "chara"
+            if (Test-Path $charaPath) {
+              Write-Host "收集 chara 输出到 $outDir"
+              Copy-Item -Path (Join-Path $charaPath "*") -Destination $outDir -Recurse -Force -ErrorAction SilentlyContinue
+            } else {
+              Write-Warning "未找到 chara 目录（可能运行失败或未生成输出）"
+            }
+
+            # 清理运行结果，准备下一个文件
+            if (Test-Path $charaPath) {
+              Remove-Item -Path $charaPath -Recurse -Force
+              Write-Host "已清理 chara 目录"
+            }
+            # 清理 test 目录下可能生成的其它输出，避免干扰
+            Get-ChildItem -Path (Join-Path (Get-Location) "test") -File -Filter "*.png" -ErrorAction SilentlyContinue | Remove-Item -Force
+          }
+
+          Write-Host "所有文件测试完成"
+
+      - name: Package results
+        shell: pwsh
+        run: |
+          $zip = "results_${{ inputs.arch }}_net${{ inputs.dotnet_version }}_${{ steps.resolve.outputs.tag }}.zip"
+          Compress-Archive -Path "results/*" -DestinationPath $zip -Force
+          Write-Host "打包完成: $zip"
+          Get-ChildItem -Path $zip | Select-Object Name, Length
+
+      - name: Upload results
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ inputs.arch }}-net${{ inputs.dotnet_version }}-${{ steps.resolve.outputs.tag }}
+          path: results_*.zip
+          if-no-files-found: error
