@@ -73,46 +73,49 @@ jobs:
           echo "gxt.py 存在"
 
       - name: Collect .gxt files (case-insensitive)
-        id: gxts
         shell: bash
         run: |
-          shopt -s nullglob nocaseglob
-          files=( gxt/*.gxt )
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "gxt/ 下未找到 .gxt 文件"
-            ls -la gxt || true
-            exit 1
-          fi
-          echo "找到 ${#files[@]} 个 .gxt 文件:"
-          printf ' - %s\n' "${files[@]}"
-          # 输出为 JSON 数组（文件名保留原样，后续用 basename 匹配）
-          json=$(python - <<'PY'
-import glob, json, os
-files = sorted(glob.glob('gxt/*.gxt')) + sorted(glob.glob('gxt/*.GXT'))
-# 去重（大小写不敏感文件系统下可能重复匹配）
-seen = {}
-for f in files:
-    key = os.path.normcase(f)
-    seen.setdefault(key, f)
-print(json.dumps(list(seen.values())))
-PY
-)
-          echo "file_list=$json" >> "$GITHUB_OUTPUT"
+          python - <<'PY'
+          import glob, os, sys
+
+          files = glob.glob('gxt/*.gxt') + glob.glob('gxt/*.GXT')
+          # 大小写不敏感去重：在 Windows 上 normcase 会小写化，正好合并；
+          # 在 Linux 上 normcase 原样返回，不会误合并真实不同的文件。
+          seen = {}
+          for f in files:
+              key = os.path.normcase(os.path.abspath(f))
+              seen.setdefault(key, f)
+          result = sorted(seen.values())
+
+          if not result:
+              print('gxt/ 下未找到 .gxt 文件', file=sys.stderr)
+              sys.exit(1)
+
+          with open('gxt_file_list.txt', 'w', encoding='utf-8') as fp:
+              for f in result:
+                  fp.write(f + '\n')
+
+          print(f'找到 {len(result)} 个 .gxt 文件:')
+          for f in result:
+              print(' -', f)
+          PY
 
       - name: Run gxt.py per file
         shell: bash
         run: |
           set -euo pipefail
-          files_json='${{ steps.gxts.outputs.file_list }}'
           results_root="results"
           mkdir -p "$results_root"
           total=0
           failures=0
 
-          # 用 python 解析 JSON，避免 shell 解析数组的坑
-          mapfile -t files < <(python -c "import json,sys; [print(x) for x in json.loads(sys.argv[1])]" "$files_json")
+          if [ ! -f gxt_file_list.txt ]; then
+            echo "缺少 gxt_file_list.txt"
+            exit 1
+          fi
 
-          for f in "${files[@]}"; do
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
             total=$((total+1))
             base=$(basename "$f")
             stem="${base%.*}"
@@ -120,9 +123,7 @@ PY
             mkdir -p "$out_dir"
             echo "===== 测试文件: $f ====="
 
-            # 固定输出在 FILE.gxt 来源目录，即 gxt/<stem>.png
             expected_png="gxt/${stem}.png"
-            # 清理可能残留的输出
             rm -f "$expected_png"
 
             stdout_log="$out_dir/stdout.log"
@@ -134,18 +135,14 @@ PY
             set -e
 
             status="PASS"
-            if [ $exit_code -ne 0 ]; then
+            if [ "$exit_code" -ne 0 ]; then
               status="FAIL"
-              failures=$((failures+1))
             fi
-            printf 'EXIT_CODE=%s\nSTATUS=%s\n' "$exit_code" "$status" > "$out_dir/exit_code.txt"
-            echo "退出码: $exit_code ($status)"
 
-            # 收集输出 png（大小写不敏感查找，因为程序可能改写大小写）
-            shopt -s nullglob nocaseglob
-            pngs=( "gxt/${stem}.png" "gxt/${stem}.PNG" )
+            # 收集输出 png（大小写不敏感）
             found=0
-            for p in "${pngs[@]}"; do
+            for ext in png PNG; do
+              p="gxt/${stem}.${ext}"
               if [ -f "$p" ]; then
                 cp -f "$p" "$out_dir/"
                 echo "已收集输出: $p"
@@ -153,21 +150,22 @@ PY
                 break
               fi
             done
-            if [ $found -eq 0 ]; then
+
+            if [ "$found" -eq 0 ] && [ "$exit_code" -eq 0 ]; then
+              status="NO_OUTPUT"
               echo "未找到预期输出 $expected_png" > "$out_dir/missing_output.txt"
-              echo "WARN: 未找到预期输出 $expected_png"
-              # 如果程序成功但没输出，也算问题；记录但按退出码定 status
-              if [ $exit_code -eq 0 ]; then
-                status="NO_OUTPUT"
-                # 不重复计 failure？按需：这里把 NO_OUTPUT 计入 failures
-                failures=$((failures+1))
-                printf 'EXIT_CODE=%s\nSTATUS=%s\n' "$exit_code" "$status" > "$out_dir/exit_code.txt"
-              fi
             fi
 
-            # 清除运行结果，准备下一个
+            if [ "$status" != "PASS" ]; then
+              failures=$((failures+1))
+            fi
+
+            printf 'EXIT_CODE=%s\nSTATUS=%s\n' "$exit_code" "$status" > "$out_dir/exit_code.txt"
+            echo "退出码: $exit_code ($status)"
+
+            # 清除运行结果
             rm -f "gxt/${stem}.png" "gxt/${stem}.PNG" 2>/dev/null || true
-          done
+          done < gxt_file_list.txt
 
           printf 'TOTAL=%s\nFAILURES=%s\n' "$total" "$failures" > "$results_root/summary.txt"
           echo "完成: $total 个文件, 失败 $failures 个"
