@@ -1,0 +1,197 @@
+name: Test GXT decoder on Selected Architecture
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: '目标OS'
+        required: true
+        type: choice
+        options:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm64
+          - windows-11-vs2026-arm
+          - windows-latest
+        default: 'windows-latest'
+      python_version:
+        description: 'Python 版本'
+        required: true
+        type: choice
+        options:
+          - '3.12'
+          - '3.14'
+        default: '3.14'
+      pillow_version:
+        description: 'pillow 版本'
+        required: true
+        type: choice
+        options:
+          - '10.0.0'
+          - '11.0.0'
+          - '12.0.0'
+          - '13.0.0'
+        default: '13.0.0'
+
+env:
+  CHAOS_REPO: Manicsteiner/ChaosChildPCTools
+
+jobs:
+  test:
+    # 根据架构选择 runner
+    runs-on: ${{ inputs.arch }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Checkout ChaosChildPCTools
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.CHAOS_REPO }}
+          path: tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install Pillow
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pillow==${{ inputs.pillow_version }}"
+          python -c "import PIL; print('Pillow', PIL.__version__)"
+
+      - name: Verify gxt.py exists
+        shell: bash
+        run: |
+          if [ ! -f tools/gxt.py ]; then
+            echo "未找到 tools/gxt.py"
+            ls -la tools
+            exit 1
+          fi
+          echo "gxt.py 存在"
+
+      - name: Collect .gxt files (case-insensitive)
+        id: gxts
+        shell: bash
+        run: |
+          shopt -s nullglob nocaseglob
+          files=( gxt/*.gxt )
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "gxt/ 下未找到 .gxt 文件"
+            ls -la gxt || true
+            exit 1
+          fi
+          echo "找到 ${#files[@]} 个 .gxt 文件:"
+          printf ' - %s\n' "${files[@]}"
+          # 输出为 JSON 数组（文件名保留原样，后续用 basename 匹配）
+          json=$(python - <<'PY'
+import glob, json, os
+files = sorted(glob.glob('gxt/*.gxt')) + sorted(glob.glob('gxt/*.GXT'))
+# 去重（大小写不敏感文件系统下可能重复匹配）
+seen = {}
+for f in files:
+    key = os.path.normcase(f)
+    seen.setdefault(key, f)
+print(json.dumps(list(seen.values())))
+PY
+)
+          echo "file_list=$json" >> "$GITHUB_OUTPUT"
+
+      - name: Run gxt.py per file
+        shell: bash
+        run: |
+          set -euo pipefail
+          files_json='${{ steps.gxts.outputs.file_list }}'
+          results_root="results"
+          mkdir -p "$results_root"
+          total=0
+          failures=0
+
+          # 用 python 解析 JSON，避免 shell 解析数组的坑
+          mapfile -t files < <(python -c "import json,sys; [print(x) for x in json.loads(sys.argv[1])]" "$files_json")
+
+          for f in "${files[@]}"; do
+            total=$((total+1))
+            base=$(basename "$f")
+            stem="${base%.*}"
+            out_dir="$results_root/${stem}"
+            mkdir -p "$out_dir"
+            echo "===== 测试文件: $f ====="
+
+            # 固定输出在 FILE.gxt 来源目录，即 gxt/<stem>.png
+            expected_png="gxt/${stem}.png"
+            # 清理可能残留的输出
+            rm -f "$expected_png"
+
+            stdout_log="$out_dir/stdout.log"
+            stderr_log="$out_dir/stderr.log"
+
+            set +e
+            python tools/gxt.py "$f" >"$stdout_log" 2>"$stderr_log"
+            exit_code=$?
+            set -e
+
+            status="PASS"
+            if [ $exit_code -ne 0 ]; then
+              status="FAIL"
+              failures=$((failures+1))
+            fi
+            printf 'EXIT_CODE=%s\nSTATUS=%s\n' "$exit_code" "$status" > "$out_dir/exit_code.txt"
+            echo "退出码: $exit_code ($status)"
+
+            # 收集输出 png（大小写不敏感查找，因为程序可能改写大小写）
+            shopt -s nullglob nocaseglob
+            pngs=( "gxt/${stem}.png" "gxt/${stem}.PNG" )
+            found=0
+            for p in "${pngs[@]}"; do
+              if [ -f "$p" ]; then
+                cp -f "$p" "$out_dir/"
+                echo "已收集输出: $p"
+                found=1
+                break
+              fi
+            done
+            if [ $found -eq 0 ]; then
+              echo "未找到预期输出 $expected_png" > "$out_dir/missing_output.txt"
+              echo "WARN: 未找到预期输出 $expected_png"
+              # 如果程序成功但没输出，也算问题；记录但按退出码定 status
+              if [ $exit_code -eq 0 ]; then
+                status="NO_OUTPUT"
+                # 不重复计 failure？按需：这里把 NO_OUTPUT 计入 failures
+                failures=$((failures+1))
+                printf 'EXIT_CODE=%s\nSTATUS=%s\n' "$exit_code" "$status" > "$out_dir/exit_code.txt"
+              fi
+            fi
+
+            # 清除运行结果，准备下一个
+            rm -f "gxt/${stem}.png" "gxt/${stem}.PNG" 2>/dev/null || true
+          done
+
+          printf 'TOTAL=%s\nFAILURES=%s\n' "$total" "$failures" > "$results_root/summary.txt"
+          echo "完成: $total 个文件, 失败 $failures 个"
+
+            - name: Package results
+        shell: bash
+        run: |
+          zip_name="results_${{ inputs.arch }}_py${{ inputs.python_version }}_pillow${{ inputs.pillow_version }}.zip"
+          # 用 python 打包，避免 zip 命令在某些 runner 缺失
+          python - <<PY
+import zipfile, os
+name = "$zip_name"
+with zipfile.ZipFile(name, 'w', zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, files in os.walk('results'):
+        for f in files:
+            full = os.path.join(root, f)
+            z.write(full, os.path.relpath(full, '.'))
+print('打包完成:', name)
+PY
+          ls -la "$zip_name"
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: gxt-results-${{ inputs.arch }}-py${{ inputs.python_version }}-pillow${{ inputs.pillow_version }}
+          path: results_*.zip
+          if-no-files-found: error

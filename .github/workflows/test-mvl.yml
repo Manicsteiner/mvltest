@@ -11,7 +11,7 @@ on:
           - arm64
           - x64
           - x64-on-arm
-        default: 'arm64'
+        default: 'x64'
       dotnet_version:
         description: '.NET 版本'
         required: true
