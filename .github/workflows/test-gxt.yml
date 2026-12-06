@@ -51,7 +51,7 @@ jobs:
           path: tools
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ inputs.python_version }}
 
@@ -76,7 +76,11 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import glob, os, sys
+          import glob, io, os, sys
+
+          # Windows 默认 stdout 可能是 cp1252，强制 UTF-8 并容错
+          sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+          sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
           files = glob.glob('gxt/*.gxt') + glob.glob('gxt/*.GXT')
           # 大小写不敏感去重：在 Windows 上 normcase 会小写化，正好合并；
@@ -182,7 +186,11 @@ jobs:
           fi
 
           python - "$zip_name" <<'PY'
-          import os, sys, zipfile
+          import io, os, sys, zipfile
+
+          # Windows 默认 stdout 可能是 cp1252，强制 UTF-8 并容错
+          sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+          sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
           zip_name = sys.argv[1]
           root = 'results'
