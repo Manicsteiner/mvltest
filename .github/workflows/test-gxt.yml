@@ -95,7 +95,7 @@ jobs:
               print('gxt/ 下未找到 .gxt 文件', file=sys.stderr)
               sys.exit(1)
 
-          with open('gxt_file_list.txt', 'w', encoding='utf-8') as fp:
+          with open('gxt_file_list.txt', 'w', encoding='utf-8', newline='\n') as fp:
               for f in result:
                   fp.write(f + '\n')
 
