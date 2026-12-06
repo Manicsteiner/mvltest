@@ -170,21 +170,31 @@ jobs:
           printf 'TOTAL=%s\nFAILURES=%s\n' "$total" "$failures" > "$results_root/summary.txt"
           echo "完成: $total 个文件, 失败 $failures 个"
 
-            - name: Package results
+      - name: Package results
         shell: bash
         run: |
+          set -euo pipefail
           zip_name="results_${{ inputs.arch }}_py${{ inputs.python_version }}_pillow${{ inputs.pillow_version }}.zip"
-          # 用 python 打包，避免 zip 命令在某些 runner 缺失
-          python - <<PY
-import zipfile, os
-name = "$zip_name"
-with zipfile.ZipFile(name, 'w', zipfile.ZIP_DEFLATED) as z:
-    for root, dirs, files in os.walk('results'):
-        for f in files:
-            full = os.path.join(root, f)
-            z.write(full, os.path.relpath(full, '.'))
-print('打包完成:', name)
-PY
+          if [ ! -d results ]; then
+            echo "results 目录不存在，创建空结果包"
+            mkdir -p results
+            echo "no results directory created by test step" > results/README.txt
+          fi
+
+          python - "$zip_name" <<'PY'
+          import os, sys, zipfile
+
+          zip_name = sys.argv[1]
+          root = 'results'
+          with zipfile.ZipFile(zip_name, 'w', zipfile.ZIP_DEFLATED) as z:
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in filenames:
+                      full = os.path.join(dirpath, fn)
+                      arc = os.path.relpath(full, '.')
+                      z.write(full, arc)
+          print('打包完成:', zip_name, os.path.getsize(zip_name), 'bytes')
+          PY
+
           ls -la "$zip_name"
 
       - name: Upload results
