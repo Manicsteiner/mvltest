@@ -1,0 +1,52 @@
+{
+    "gxt": [
+        {
+            "name": "BG0507NA",
+            "from": "Chaos Child Love CHuchu PSV"
+        },
+        {
+            "name": "EV_FK03A",
+            "from": "Chaos Head Love CHuchu PSV"
+        },
+        {
+            "name": "EV_FS01A",
+            "from": "Chaos Head Love CHuchu PSV"
+        }
+    ],
+    "gxt-mvl": [
+        {
+            "name": "ARI_BXA",
+            "from": "Chaos Child Love CHuchu PSV"
+        }
+    ],
+    "lay": [
+        {
+            "name": "MOE_DLA",
+            "from": "Steins Gate Hiyoku Renri no Darling PC"
+        }
+    ],
+    "lay-psv": [
+        {
+            "name": "RIM_SBG",
+            "from": "Chaos Head Love CHuchu PSV"
+        }
+    ],
+    "mvl": [
+        {
+            "name": "ARI_LAA2",
+            "from": "Iwakura Aria PC"
+        },
+        {
+            "name": "mu_lbb",
+            "from": "Memories Off 5 Togireta Film PC"
+        },
+        {
+            "name": "nan_s4e",
+            "from": "Chaos Head Noah PC"
+        },
+        {
+            "name": "nen_lch",
+            "from": "Memories Off 9 FD Break out of My Shell NSW"
+        }
+    ]
+}
